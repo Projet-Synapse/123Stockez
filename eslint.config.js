@@ -17,6 +17,8 @@ module.exports = defineConfig([
       'desktop/build/**',
       'desktop/renderer/**',
       'desktop/node_modules/**',
+      'server/**',
+      'packages/**',
       'release/**',
       'supabase/.branches/**',
       'supabase/.temp/**',

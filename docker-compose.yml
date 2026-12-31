@@ -1,0 +1,49 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-stockez}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-stockez_dev_change_me}
+      POSTGRES_DB: ${POSTGRES_DB:-stockez}
+    volumes:
+      - stockez_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U ${POSTGRES_USER:-stockez} -d ${POSTGRES_DB:-stockez}']
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  server:
+    build:
+      context: ./server
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file:
+      - path: ./server/.env
+        required: false
+    environment:
+      NODE_ENV: ${NODE_ENV:-development}
+      HOST: 0.0.0.0
+      PORT: 3100
+      DATABASE_URL: postgres://${POSTGRES_USER:-stockez}:${POSTGRES_PASSWORD:-stockez_dev_change_me}@postgres:5432/${POSTGRES_DB:-stockez}
+      JWT_SECRET: ${JWT_SECRET:-dev-only-secret-change-me-at-least-32-chars}
+      STORAGE_BACKEND: ${STORAGE_BACKEND:-local}
+      STORAGE_LOCAL_DIR: /data/blobs
+    ports:
+      # Écoute uniquement en local sur le serveur : l'accès extérieur passe par Tailscale Serve
+      - '127.0.0.1:3100:3100'
+    volumes:
+      - stockez_blobs:/data/blobs
+    healthcheck:
+      test: ['CMD-SHELL', 'wget -qO- http://127.0.0.1:3100/health || exit 1']
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  stockez_pgdata:
+  stockez_blobs:
