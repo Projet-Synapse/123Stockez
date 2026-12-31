@@ -1,0 +1,64 @@
+name: Server & SDK CI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'server/**'
+      - 'packages/sdk/**'
+      - 'docker-compose.yml'
+      - '.github/workflows/server-ci.yml'
+  pull_request:
+    paths:
+      - 'server/**'
+      - 'packages/sdk/**'
+      - 'docker-compose.yml'
+      - '.github/workflows/server-ci.yml'
+
+jobs:
+  server-and-sdk:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: stockez
+          POSTGRES_PASSWORD: stockez_ci_password
+          POSTGRES_DB: stockez_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Validate docker-compose.yml
+        run: docker compose config -q
+
+      - name: Install & verify SDK (@synapse/stockez)
+        working-directory: packages/sdk
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run typecheck
+          pnpm run build
+          pnpm test
+
+      - name: Install & verify Server against PostgreSQL 17
+        working-directory: server
+        env:
+          DATABASE_URL: postgres://stockez:stockez_ci_password@127.0.0.1:5432/stockez_test
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run typecheck
+          pnpm run build
+          pnpm test

@@ -45,3 +45,8 @@ release/
 
 # Tooling caches
 .eslintcache
+
+# 123Stockez server
+server/.env
+server/data/
+packages/*/dist/

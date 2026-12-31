@@ -11,3 +11,7 @@ release
 pnpm-lock.yaml
 assets
 template
+server/dist
+packages/sdk/dist
+server/pnpm-lock.yaml
+packages/sdk/pnpm-lock.yaml
