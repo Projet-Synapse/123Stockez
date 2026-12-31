@@ -43,8 +43,8 @@ describe('123Stockez server end-to-end', () => {
   });
 
   afterAll(async () => {
-    await server.app.close();
-    await db.close();
+    await server?.app.close();
+    await db?.close();
     await rm(blobDir, { recursive: true, force: true });
   });
 

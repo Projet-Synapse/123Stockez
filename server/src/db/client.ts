@@ -1,4 +1,4 @@
-import { Pool, type PoolClient, type QueryResultRow } from 'pg';
+import { Pool, type PoolClient, type QueryResult as PgQueryResult, type QueryResultRow } from 'pg';
 
 export interface QueryResult<T extends QueryResultRow = QueryResultRow> {
   rows: T[];
@@ -12,6 +12,14 @@ export interface DbQueryExecutor {
 export interface DbClient extends DbQueryExecutor {
   transaction<T>(fn: (tx: DbQueryExecutor) => Promise<T>): Promise<T>;
   close(): Promise<void>;
+}
+
+function normalizePgResult<T extends QueryResultRow>(
+  res: PgQueryResult<T> | Array<PgQueryResult<T>>,
+): QueryResult<T> {
+  const last = Array.isArray(res) ? res[res.length - 1] : res;
+  const rows = last?.rows ?? [];
+  return { rows, rowCount: last?.rowCount ?? rows.length };
 }
 
 export class PgDbClient implements DbClient {
@@ -31,7 +39,7 @@ export class PgDbClient implements DbClient {
     params: unknown[] = [],
   ): Promise<QueryResult<T>> {
     const res = await this.pool.query<T>(text, params);
-    return { rows: res.rows, rowCount: res.rowCount ?? res.rows.length };
+    return normalizePgResult(res);
   }
 
   async transaction<T>(fn: (tx: DbQueryExecutor) => Promise<T>): Promise<T> {
@@ -44,7 +52,7 @@ export class PgDbClient implements DbClient {
           params: unknown[] = [],
         ): Promise<QueryResult<R>> {
           const res = await client.query<R>(text, params);
-          return { rows: res.rows, rowCount: res.rowCount ?? res.rows.length };
+          return normalizePgResult(res);
         },
       };
       const result = await fn(tx);
