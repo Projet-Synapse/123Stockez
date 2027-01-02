@@ -6,6 +6,9 @@ import type {
   DataRecord,
   FileRecord,
   SessionResponse,
+  SpaceInfo,
+  SpaceMember,
+  SpaceRole,
   StockezClientOptions,
   TokenScope,
 } from './types.js';
@@ -57,6 +60,9 @@ export function createStockezClient(options: StockezClientOptions) {
     }
     return json as T;
   }
+
+  const spacesBase = () => `/v1/apps/${encodeURIComponent(appSlug)}/spaces`;
+  const spacePath = (spaceId: string) => `${spacesBase()}/${encodeURIComponent(spaceId)}`;
 
   return {
     baseUrl,
@@ -312,6 +318,219 @@ export function createStockezClient(options: StockezClientOptions) {
           `/v1/apps/${encodeURIComponent(appSlug)}/files/${encodeURIComponent(fileId)}/restore`,
           { method: 'POST' },
         );
+      },
+    },
+
+    /**
+     * Espaces partagés : un groupe borné de fichiers (préfixe de chemin du propriétaire)
+     * et d'enregistrements associés, partagé avec d'autres comptes (editor / viewer).
+     */
+    spaces: {
+      create(input: { name: string; pathPrefix: string }) {
+        return request<SpaceInfo>(`${spacesBase()}`, { method: 'POST', body: JSON.stringify(input) });
+      },
+      list() {
+        return request<{ owned: SpaceInfo[]; sharedWithMe: Array<SpaceInfo & { ownerEmail: string }> }>(
+          spacesBase(),
+        );
+      },
+      get(spaceId: string) {
+        return request<SpaceInfo>(spacePath(spaceId));
+      },
+      delete(spaceId: string) {
+        return request<{ deleted: boolean }>(spacePath(spaceId), { method: 'DELETE' });
+      },
+      share(spaceId: string, email: string, role: Exclude<SpaceRole, 'owner'> = 'editor') {
+        return request<SpaceMember>(`${spacePath(spaceId)}/members`, {
+          method: 'POST',
+          body: JSON.stringify({ email, role }),
+        });
+      },
+      listMembers(spaceId: string) {
+        return request<{ members: SpaceMember[] }>(`${spacePath(spaceId)}/members`);
+      },
+      setRole(spaceId: string, userId: string, role: Exclude<SpaceRole, 'owner'>) {
+        return request<{ spaceId: string; userId: string; role: SpaceRole }>(
+          `${spacePath(spaceId)}/members/${encodeURIComponent(userId)}`,
+          { method: 'PATCH', body: JSON.stringify({ role }) },
+        );
+      },
+      /** Le propriétaire retire un membre. */
+      removeMember(spaceId: string, userId: string) {
+        return request<{ removed: boolean; userId: string }>(
+          `${spacePath(spaceId)}/members/${encodeURIComponent(userId)}`,
+          { method: 'DELETE' },
+        );
+      },
+      /** Le membre quitte lui-même l'espace. */
+      leave(spaceId: string) {
+        return request<{ removed: boolean; userId: string }>(`${spacePath(spaceId)}/members/me`, {
+          method: 'DELETE',
+        });
+      },
+      attachRecord(spaceId: string, collection: string, id: string) {
+        return request<{ attached: boolean; collection: string; id: string }>(
+          `${spacePath(spaceId)}/records`,
+          {
+            method: 'PUT',
+            body: JSON.stringify({ collection, id }),
+          },
+        );
+      },
+      detachRecord(spaceId: string, collection: string, id: string) {
+        return request<{ detached: boolean }>(
+          `${spacePath(spaceId)}/records/${encodeURIComponent(collection)}/${encodeURIComponent(id)}`,
+          { method: 'DELETE' },
+        );
+      },
+      listRecords(spaceId: string) {
+        return request<{ items: Array<{ collection: string; id: string; attachedAt: string }> }>(
+          `${spacePath(spaceId)}/records`,
+        );
+      },
+      data<T extends Record<string, unknown> = Record<string, unknown>>(spaceId: string, collection: string) {
+        const prefix = `${spacePath(spaceId)}/data/${encodeURIComponent(collection)}`;
+        return {
+          list(params?: { limit?: number; offset?: number; includeDeleted?: boolean }) {
+            const qs = new URLSearchParams();
+            if (params?.limit !== undefined) qs.set('limit', String(params.limit));
+            if (params?.offset !== undefined) qs.set('offset', String(params.offset));
+            if (params?.includeDeleted) qs.set('includeDeleted', 'true');
+            const q = qs.toString();
+            return request<{ items: Array<DataRecord<T>>; limit: number; offset: number; hasMore: boolean }>(
+              `${prefix}${q ? `?${q}` : ''}`,
+            );
+          },
+          get(id: string) {
+            return request<DataRecord<T>>(`${prefix}/${encodeURIComponent(id)}`);
+          },
+          upsert(id: string, data: T, expectedVersion?: number) {
+            return request<DataRecord<T>>(`${prefix}/${encodeURIComponent(id)}`, {
+              method: 'PUT',
+              body: JSON.stringify({ data, expectedVersion }),
+            });
+          },
+          patch(id: string, patch: Partial<T>, expectedVersion?: number) {
+            return request<DataRecord<T>>(`${prefix}/${encodeURIComponent(id)}`, {
+              method: 'PATCH',
+              body: JSON.stringify({ patch, expectedVersion }),
+            });
+          },
+          delete(id: string, expectedVersion?: number) {
+            const q = expectedVersion !== undefined ? `?expectedVersion=${expectedVersion}` : '';
+            return request<{ deleted: boolean; version: number }>(`${prefix}/${encodeURIComponent(id)}${q}`, {
+              method: 'DELETE',
+            });
+          },
+        };
+      },
+      files(spaceId: string) {
+        const prefix = `${spacePath(spaceId)}/files`;
+        return {
+          list(params?: { prefix?: string; includeTrashed?: boolean; limit?: number; offset?: number }) {
+            const qs = new URLSearchParams();
+            if (params?.prefix) qs.set('prefix', params.prefix);
+            if (params?.includeTrashed) qs.set('includeTrashed', 'true');
+            if (params?.limit !== undefined) qs.set('limit', String(params.limit));
+            if (params?.offset !== undefined) qs.set('offset', String(params.offset));
+            const q = qs.toString();
+            return request<{ items: FileRecord[]; limit: number; offset: number; hasMore: boolean }>(
+              `${prefix}${q ? `?${q}` : ''}`,
+            );
+          },
+          async upload(input: {
+            path: string;
+            data: Uint8Array;
+            contentType?: string;
+            expectedVersion?: number;
+            deviceId?: string;
+            onProgress?: (uploadedBytes: number, totalBytes: number) => void;
+          }): Promise<FileRecord> {
+            const contentType = input.contentType ?? 'application/octet-stream';
+            if (input.data.byteLength <= chunkThreshold) {
+              const qs = new URLSearchParams({ path: input.path });
+              if (input.expectedVersion !== undefined)
+                qs.set('expectedVersion', String(input.expectedVersion));
+              if (input.deviceId) qs.set('deviceId', input.deviceId);
+              const file = await request<FileRecord>(`${prefix}/content?${qs.toString()}`, {
+                method: 'PUT',
+                headers: { 'content-type': contentType },
+                body: new Uint8Array(input.data),
+              });
+              input.onProgress?.(input.data.byteLength, input.data.byteLength);
+              return file;
+            }
+            const init = await request<{ uploadId: string; chunkSize: number; totalChunks: number }>(
+              `${spacePath(spaceId)}/uploads`,
+              {
+                method: 'POST',
+                body: JSON.stringify({
+                  path: input.path,
+                  contentType,
+                  totalSize: input.data.byteLength,
+                  chunkSize,
+                  expectedVersion: input.expectedVersion,
+                  deviceId: input.deviceId,
+                }),
+              },
+            );
+            let sent = 0;
+            for (let i = 0; i < init.totalChunks; i++) {
+              const start = i * init.chunkSize;
+              const end = Math.min(input.data.byteLength, start + init.chunkSize);
+              const slice = input.data.subarray(start, end);
+              await request(
+                `${spacePath(spaceId)}/uploads/${encodeURIComponent(init.uploadId)}/chunks/${i}`,
+                {
+                  method: 'PUT',
+                  headers: { 'content-type': 'application/octet-stream' },
+                  body: new Uint8Array(slice),
+                },
+              );
+              sent += slice.byteLength;
+              input.onProgress?.(sent, input.data.byteLength);
+            }
+            return request<FileRecord>(
+              `${spacePath(spaceId)}/uploads/${encodeURIComponent(init.uploadId)}/complete`,
+              { method: 'POST' },
+            );
+          },
+          async download(
+            fileId: string,
+          ): Promise<{ data: Uint8Array; contentType: string; etag: string | null }> {
+            const headers = new Headers();
+            const token = options.getToken ? await options.getToken() : null;
+            if (token) headers.set('authorization', `Bearer ${token}`);
+            const res = await fetchFn(`${baseUrl}${prefix}/${encodeURIComponent(fileId)}/content`, {
+              headers,
+            });
+            if (!res.ok) {
+              throw new StockezError(
+                res.status,
+                'DOWNLOAD_FAILED',
+                `Téléchargement impossible (HTTP ${res.status})`,
+              );
+            }
+            const buf = new Uint8Array(await res.arrayBuffer());
+            return {
+              data: buf,
+              contentType: res.headers.get('content-type') ?? 'application/octet-stream',
+              etag: res.headers.get('etag'),
+            };
+          },
+          move(fileId: string, newPath: string, expectedVersion?: number) {
+            return request<FileRecord>(`${prefix}/${encodeURIComponent(fileId)}/move`, {
+              method: 'POST',
+              body: JSON.stringify({ newPath, expectedVersion }),
+            });
+          },
+          trash(fileId: string) {
+            return request<FileRecord>(`${prefix}/${encodeURIComponent(fileId)}`, { method: 'DELETE' });
+          },
+          restore(fileId: string) {
+            return request<FileRecord>(`${prefix}/${encodeURIComponent(fileId)}/restore`, { method: 'POST' });
+          },
+        };
       },
     },
 

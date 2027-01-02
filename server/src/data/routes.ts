@@ -26,6 +26,7 @@ interface RecordRow {
   created_at: string;
   updated_at: string;
   deleted_at: string | null;
+  updated_by?: string | null;
 }
 
 function serializeRecord(r: RecordRow) {
@@ -37,6 +38,7 @@ function serializeRecord(r: RecordRow) {
     createdAt: r.created_at,
     updatedAt: r.updated_at,
     deletedAt: r.deleted_at,
+    updatedBy: r.updated_by ?? r.owner_id,
   };
 }
 
@@ -100,7 +102,7 @@ export function registerDataRoutes(
 
     params.push(limit, offset);
     const res = await db.query<RecordRow>(
-      `SELECT owner_id, collection, id, data, version::text, created_at, updated_at, deleted_at
+      `SELECT owner_id, collection, id, data, version::text, created_at, updated_at, deleted_at, updated_by
        FROM "${appRow.schema_name}".records
        WHERE ${where.join(' AND ')}
        ORDER BY updated_at DESC, id ASC
@@ -128,7 +130,7 @@ export function registerDataRoutes(
     if (!appRow) return reply.code(404).send({ error: 'APP_NOT_FOUND', message: 'Application inconnue' });
 
     const res = await db.query<RecordRow>(
-      `SELECT owner_id, collection, id, data, version::text, created_at, updated_at, deleted_at
+      `SELECT owner_id, collection, id, data, version::text, created_at, updated_at, deleted_at, updated_by
        FROM "${appRow.schema_name}".records
        WHERE owner_id = $1 AND collection = $2 AND id = $3`,
       [request.auth!.userId, collection, id],
@@ -173,11 +175,12 @@ export function registerDataRoutes(
 
       const nextVersion = currentVersion + 1;
       const saved = await tx.query<RecordRow>(
-        `INSERT INTO "${appRow.schema_name}".records (owner_id, collection, id, data, version, deleted_at)
-         VALUES ($1, $2, $3, $4::jsonb, $5, NULL)
+        `INSERT INTO "${appRow.schema_name}".records (owner_id, collection, id, data, version, deleted_at, updated_by)
+         VALUES ($1, $2, $3, $4::jsonb, $5, NULL, $1)
          ON CONFLICT (owner_id, collection, id)
-         DO UPDATE SET data = EXCLUDED.data, version = EXCLUDED.version, updated_at = now(), deleted_at = NULL
-         RETURNING owner_id, collection, id, data, version::text, created_at, updated_at, deleted_at`,
+         DO UPDATE SET data = EXCLUDED.data, version = EXCLUDED.version, updated_at = now(), deleted_at = NULL,
+                       updated_by = EXCLUDED.updated_by
+         RETURNING owner_id, collection, id, data, version::text, created_at, updated_at, deleted_at, updated_by`,
         [userId, collection, id, JSON.stringify(parsed.data.data), nextVersion],
       );
 
@@ -189,7 +192,7 @@ export function registerDataRoutes(
         entityId: id,
         op: 'upsert',
         version: nextVersion,
-        payload: { updatedAt: saved.rows[0].updated_at },
+        payload: { updatedAt: saved.rows[0].updated_at, updatedBy: userId },
       });
 
       return { conflict: false as const, row: saved.rows[0], created: !current };
@@ -223,7 +226,7 @@ export function registerDataRoutes(
     const userId = request.auth!.userId;
     const outcome = await db.transaction(async (tx) => {
       const currentRes = await tx.query<RecordRow>(
-        `SELECT owner_id, collection, id, data, version::text, created_at, updated_at, deleted_at
+        `SELECT owner_id, collection, id, data, version::text, created_at, updated_at, deleted_at, updated_by
          FROM "${appRow.schema_name}".records
          WHERE owner_id = $1 AND collection = $2 AND id = $3
          FOR UPDATE`,
@@ -241,9 +244,9 @@ export function registerDataRoutes(
       const merged = { ...current.data, ...parsed.data.patch };
       const saved = await tx.query<RecordRow>(
         `UPDATE "${appRow.schema_name}".records
-         SET data = $4::jsonb, version = $5, updated_at = now()
+         SET data = $4::jsonb, version = $5, updated_at = now(), updated_by = $1
          WHERE owner_id = $1 AND collection = $2 AND id = $3
-         RETURNING owner_id, collection, id, data, version::text, created_at, updated_at, deleted_at`,
+         RETURNING owner_id, collection, id, data, version::text, created_at, updated_at, deleted_at, updated_by`,
         [userId, collection, id, JSON.stringify(merged), nextVersion],
       );
       await hub.recordAndPublish(tx, {
@@ -254,7 +257,7 @@ export function registerDataRoutes(
         entityId: id,
         op: 'upsert',
         version: nextVersion,
-        payload: { updatedAt: saved.rows[0].updated_at },
+        payload: { updatedAt: saved.rows[0].updated_at, updatedBy: userId },
       });
       return { row: saved.rows[0] };
     });
@@ -318,7 +321,7 @@ export function registerDataRoutes(
         const nextVersion = currentVersion + 1;
         await tx.query(
           `UPDATE "${appRow.schema_name}".records
-         SET deleted_at = now(), updated_at = now(), version = $4
+         SET deleted_at = now(), updated_at = now(), version = $4, updated_by = $1
          WHERE owner_id = $1 AND collection = $2 AND id = $3`,
           [userId, collection, id, nextVersion],
         );
@@ -330,7 +333,7 @@ export function registerDataRoutes(
           entityId: id,
           op: 'delete',
           version: nextVersion,
-          payload: {},
+          payload: { updatedBy: userId },
         });
         return { ok: true as const, version: nextVersion };
       });

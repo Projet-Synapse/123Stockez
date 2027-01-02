@@ -35,6 +35,20 @@ export function registerFileRoutes(
   files: FileService,
   requireAuth: (req: FastifyRequest, reply: FastifyReply) => Promise<void>,
 ): void {
+  // Une session ouverte dans un espace partagé ne se poursuit que via les routes de cet espace,
+  // qui revérifient le rôle et le périmètre à chaque appel.
+  const rejectSpaceSession = async (appSlug: string, userId: string, uploadId: string) => {
+    if (!/^[0-9a-f-]{36}$/i.test(uploadId)) return;
+    const info = await files.getUploadSessionInfo(appSlug, userId, uploadId).catch(() => null);
+    if (info?.spaceId) {
+      throw new FileServiceError(
+        404,
+        'UPLOAD_NOT_FOUND',
+        'Cette session appartient à un espace partagé : utiliser /spaces/:spaceId/uploads',
+      );
+    }
+  };
+
   const handleError = (err: unknown, reply: FastifyReply) => {
     if (err instanceof FileServiceError) {
       return reply.code(err.statusCode).send({ error: err.code, message: err.message, ...err.extra });
@@ -224,6 +238,7 @@ export function registerFileRoutes(
     if (!access.ok)
       return reply.code(access.statusCode).send({ error: 'FORBIDDEN', message: access.message });
     try {
+      await rejectSpaceSession(appSlug, request.auth!.userId, uploadId);
       return reply.send(await files.getUploadStatus(appSlug, request.auth!.userId, uploadId));
     } catch (err) {
       return handleError(err, reply);
@@ -253,6 +268,7 @@ export function registerFileRoutes(
           : Buffer.alloc(0);
 
       try {
+        await rejectSpaceSession(appSlug, request.auth!.userId, uploadId);
         const res = await files.putUploadChunk({
           appSlug,
           ownerId: request.auth!.userId,
@@ -276,6 +292,7 @@ export function registerFileRoutes(
       if (!access.ok)
         return reply.code(access.statusCode).send({ error: 'FORBIDDEN', message: access.message });
       try {
+        await rejectSpaceSession(appSlug, request.auth!.userId, uploadId);
         const file = await files.completeChunkedUpload(appSlug, request.auth!.userId, uploadId);
         return reply.code(201).send(file);
       } catch (err) {

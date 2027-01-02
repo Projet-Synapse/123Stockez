@@ -1,5 +1,6 @@
 import { EventEmitter } from 'node:events';
 import type { DbQueryExecutor } from '../db/client.js';
+import { listEventRecipients } from '../shares/feed.js';
 
 export type ChangeEntityType = 'record' | 'file';
 export type ChangeOp = 'upsert' | 'delete' | 'move' | 'trash' | 'restore';
@@ -54,6 +55,16 @@ export class ChangeHub {
       createdAt: res.rows[0].created_at,
     };
     this.emitter.emit(this.channel(event.appSlug, event.ownerId), event);
+    // Diffusion aux membres actuels des espaces partagés concernés. Chaque abonné
+    // revérifie la visibilité au moment de l'envoi (révocation immédiate).
+    try {
+      const recipients = await listEventRecipients(db, event);
+      for (const userId of recipients) {
+        if (userId !== event.ownerId) this.emitter.emit(this.channel(event.appSlug, userId), event);
+      }
+    } catch {
+      // La diffusion temps réel ne doit jamais faire échouer l'écriture ; le flux incrémental rattrape.
+    }
     return event;
   }
 
