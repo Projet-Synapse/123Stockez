@@ -2,6 +2,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { AppRegistryService } from '../apps/service.js';
 import { assertAppAccess } from '../auth/middleware.js';
 import type { DbClient } from '../db/client.js';
+import { filterLiveEvent, readVisibleChanges } from '../shares/feed.js';
 import type { ChangeEvent, ChangeHub } from './hub.js';
 
 export function registerChangeRoutes(
@@ -26,42 +27,8 @@ export function registerChangeRoutes(
     const since = Math.max(0, Number.parseInt(q.since ?? '0', 10) || 0);
     const limit = Math.min(500, Math.max(1, Number.parseInt(q.limit ?? '200', 10) || 200));
 
-    const res = await db.query<{
-      seq: string;
-      app_slug: string;
-      owner_id: string;
-      entity_type: 'record' | 'file';
-      collection_or_path: string;
-      entity_id: string;
-      op: ChangeEvent['op'];
-      version: string;
-      payload: Record<string, unknown>;
-      created_at: string;
-    }>(
-      `SELECT seq::text, app_slug, owner_id, entity_type, collection_or_path, entity_id,
-              op, version::text, payload, created_at
-       FROM stockez_core.change_events
-       WHERE app_slug = $1 AND owner_id = $2 AND seq > $3
-       ORDER BY seq ASC
-       LIMIT $4`,
-      [appSlug, request.auth!.userId, since, limit],
-    );
-
-    const events: ChangeEvent[] = res.rows.map((r) => ({
-      seq: Number(r.seq),
-      appSlug: r.app_slug,
-      ownerId: r.owner_id,
-      entityType: r.entity_type,
-      collectionOrPath: r.collection_or_path,
-      entityId: r.entity_id,
-      op: r.op,
-      version: Number(r.version),
-      payload: r.payload,
-      createdAt: r.created_at,
-    }));
-    const nextCursor = events.length > 0 ? events[events.length - 1].seq : since;
-
-    return reply.send({ events, nextCursor, hasMore: events.length === limit });
+    // Événements de l'utilisateur + événements des espaces actuellement partagés avec lui.
+    return reply.send(await readVisibleChanges(db, request.auth!, appSlug, since, limit));
   });
 
   app.get('/v1/apps/:appSlug/changes/stream', { preHandler: requireAuth }, async (request, reply) => {
@@ -89,49 +56,28 @@ export function registerChangeRoutes(
     // Rattrapage initial si `since` est fourni
     const since = Math.max(0, Number.parseInt(q.since ?? '0', 10) || 0);
     if (q.since !== undefined) {
-      const backlog = await db.query<{
-        seq: string;
-        app_slug: string;
-        owner_id: string;
-        entity_type: 'record' | 'file';
-        collection_or_path: string;
-        entity_id: string;
-        op: ChangeEvent['op'];
-        version: string;
-        payload: Record<string, unknown>;
-        created_at: string;
-      }>(
-        `SELECT seq::text, app_slug, owner_id, entity_type, collection_or_path, entity_id,
-                op, version::text, payload, created_at
-         FROM stockez_core.change_events
-         WHERE app_slug = $1 AND owner_id = $2 AND seq > $3
-         ORDER BY seq ASC
-         LIMIT 500`,
-        [appSlug, request.auth!.userId, since],
-      );
-      for (const r of backlog.rows) {
-        writeEvent({
-          seq: Number(r.seq),
-          appSlug: r.app_slug,
-          ownerId: r.owner_id,
-          entityType: r.entity_type,
-          collectionOrPath: r.collection_or_path,
-          entityId: r.entity_id,
-          op: r.op,
-          version: Number(r.version),
-          payload: r.payload,
-          createdAt: r.created_at,
-        });
-      }
+      const backlog = await readVisibleChanges(db, request.auth!, appSlug, since, 500);
+      for (const ev of backlog.events) writeEvent(ev);
     }
 
     reply.raw.write(': connected\n\n');
-    const unsubscribe = hub.subscribe(appSlug, request.auth!.userId, writeEvent);
+    const auth = request.auth!;
+    let closed = false;
+    // Revérification à chaque événement : un membre révoqué ne reçoit plus rien,
+    // et un jeton restreint à un préfixe ne voit pas les fichiers hors préfixe.
+    const unsubscribe = hub.subscribe(appSlug, auth.userId, (event) => {
+      void filterLiveEvent(db, auth, event)
+        .then((visible) => {
+          if (visible && !closed) writeEvent(visible);
+        })
+        .catch(() => undefined);
+    });
     const heartbeat = setInterval(() => {
       reply.raw.write(': ping\n\n');
     }, 25_000);
 
     request.raw.on('close', () => {
+      closed = true;
       clearInterval(heartbeat);
       unsubscribe();
     });

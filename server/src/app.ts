@@ -14,6 +14,7 @@ import type { DbClient } from './db/client.js';
 import { createBlobStore, type BlobStore } from './files/blobStore.js';
 import { registerFileRoutes } from './files/routes.js';
 import { FileService } from './files/service.js';
+import { registerShareRoutes } from './shares/routes.js';
 
 export interface BuildServerDeps {
   config: ServerConfig;
@@ -120,6 +121,7 @@ export async function buildServer(deps: BuildServerDeps): Promise<{
   registerDataRoutes(app, db, appRegistry, changeHub, requireAuth);
   registerFileRoutes(app, config, appRegistry, fileService, requireAuth);
   registerChangeRoutes(app, db, appRegistry, changeHub, requireAuth);
+  registerShareRoutes(app, config, db, appRegistry, fileService, changeHub, requireAuth);
 
   return { app, authService, appRegistry, fileService, changeHub };
 }

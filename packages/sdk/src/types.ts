@@ -66,6 +66,10 @@ export interface DataRecord<T extends Record<string, unknown> = Record<string, u
   createdAt: string;
   updatedAt: string;
   deletedAt: string | null;
+  /** Auteur de la dernière modification (présent si le serveur gère les espaces partagés). */
+  updatedBy?: string | null;
+  /** Propriétaire de l'enregistrement (renvoyé par les routes d'espaces partagés). */
+  ownerId?: string;
 }
 
 export interface FileRecord {
@@ -81,6 +85,31 @@ export interface FileRecord {
   trashedAt: string | null;
   createdAt: string;
   updatedAt: string;
+  updatedBy?: string | null;
+  ownerId?: string;
+}
+
+export type SpaceRole = 'owner' | 'editor' | 'viewer';
+
+export interface SpaceInfo {
+  id: string;
+  appSlug: string;
+  ownerId: string;
+  name: string;
+  pathPrefix: string;
+  role: SpaceRole;
+  canWrite: boolean;
+  createdAt: string;
+  updatedAt: string;
+  ownerEmail?: string;
+}
+
+export interface SpaceMember {
+  spaceId?: string;
+  userId: string;
+  email: string | null;
+  role: SpaceRole;
+  createdAt: string;
 }
 
 export interface ChangeEvent {

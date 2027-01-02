@@ -16,6 +16,8 @@ export interface FileRecord {
   trashedAt: string | null;
   createdAt: string;
   updatedAt: string;
+  /** Auteur de la dernière modification (propriétaire ou éditeur d'un espace partagé). */
+  updatedBy: string | null;
 }
 
 interface FileRow {
@@ -33,6 +35,7 @@ interface FileRow {
   trashed_at: string | null;
   created_at: string;
   updated_at: string;
+  updated_by?: string | null;
 }
 
 export class FileServiceError extends Error {
@@ -72,6 +75,7 @@ function toRecord(r: FileRow): FileRecord {
     trashedAt: r.trashed_at,
     createdAt: r.created_at,
     updatedAt: r.updated_at,
+    updatedBy: r.updated_by ?? r.owner_id,
   };
 }
 
@@ -101,6 +105,8 @@ export class FileService {
     expectedVersion?: number;
     deviceId?: string | null;
     metadata?: Record<string, unknown>;
+    /** Utilisateur qui écrit (défaut : le propriétaire). */
+    actorId?: string;
   }): Promise<{ file: FileRecord; created: boolean }> {
     const path = normalizeFilePath(input.path);
     const existingRes = await this.db.query<FileRow>(
@@ -127,7 +133,8 @@ export class FileService {
         const up = await tx.query<FileRow>(
           `UPDATE stockez_core.files
            SET size_bytes = $2, sha256 = $3, content_type = $4, blob_key = $5,
-               version = $6, device_id = $7, metadata = $8::jsonb, updated_at = now()
+               version = $6, device_id = $7, metadata = $8::jsonb, updated_at = now(),
+               updated_by = $9
            WHERE id = $1
            RETURNING *`,
           [
@@ -139,14 +146,15 @@ export class FileService {
             nextVersion,
             input.deviceId ?? null,
             JSON.stringify(input.metadata ?? existing.metadata ?? {}),
+            input.actorId ?? input.ownerId,
           ],
         );
         row = up.rows[0];
       } else {
         const ins = await tx.query<FileRow>(
           `INSERT INTO stockez_core.files
-             (id, app_slug, owner_id, path, size_bytes, sha256, content_type, blob_key, version, device_id, metadata)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb)
+             (id, app_slug, owner_id, path, size_bytes, sha256, content_type, blob_key, version, device_id, metadata, updated_by)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12)
            RETURNING *`,
           [
             fileId,
@@ -160,6 +168,7 @@ export class FileService {
             nextVersion,
             input.deviceId ?? null,
             JSON.stringify(input.metadata ?? {}),
+            input.actorId ?? input.ownerId,
           ],
         );
         row = ins.rows[0];
@@ -173,7 +182,12 @@ export class FileService {
         entityId: row.id,
         op: 'upsert',
         version: nextVersion,
-        payload: { sizeBytes: putRes.sizeBytes, sha256: putRes.sha256, path },
+        payload: {
+          sizeBytes: putRes.sizeBytes,
+          sha256: putRes.sha256,
+          path,
+          updatedBy: input.actorId ?? input.ownerId,
+        },
       });
       return row;
     });
@@ -191,6 +205,9 @@ export class FileService {
     expectedSha256?: string;
     expectedVersion?: number;
     deviceId?: string | null;
+    /** Espace partagé visé (envoi par un éditeur) et propriétaire de cet espace. */
+    spaceId?: string | null;
+    targetOwnerId?: string | null;
   }) {
     const path = normalizeFilePath(input.path);
     const totalChunks = Math.max(1, Math.ceil(input.totalSize / input.chunkSize));
@@ -199,8 +216,8 @@ export class FileService {
     const res = await this.db.query<{ id: string }>(
       `INSERT INTO stockez_core.upload_sessions
          (app_slug, owner_id, path, content_type, total_size, chunk_size, total_chunks,
-          expected_sha256, expected_version, device_id, expires_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+          expected_sha256, expected_version, device_id, expires_at, space_id, target_owner_id)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
        RETURNING id`,
       [
         input.appSlug,
@@ -214,6 +231,8 @@ export class FileService {
         input.expectedVersion ?? null,
         input.deviceId ?? null,
         expiresAt,
+        input.spaceId ?? null,
+        input.targetOwnerId ?? null,
       ],
     );
     return {
@@ -293,7 +312,33 @@ export class FileService {
     };
   }
 
-  async completeChunkedUpload(appSlug: string, ownerId: string, uploadId: string): Promise<FileRecord> {
+  /** Métadonnées d'une session d'envoi appartenant à l'appelant (sans contenu). */
+  async getUploadSessionInfo(
+    appSlug: string,
+    ownerId: string,
+    uploadId: string,
+  ): Promise<{ path: string; spaceId: string | null; targetOwnerId: string | null }> {
+    const res = await this.db.query<{
+      path: string;
+      space_id: string | null;
+      target_owner_id: string | null;
+    }>(
+      `SELECT path, space_id, target_owner_id
+       FROM stockez_core.upload_sessions
+       WHERE id = $1 AND app_slug = $2 AND owner_id = $3`,
+      [uploadId, appSlug, ownerId],
+    );
+    const s = res.rows[0];
+    if (!s) throw new FileServiceError(404, 'UPLOAD_NOT_FOUND', 'Session d’envoi introuvable');
+    return { path: s.path, spaceId: s.space_id, targetOwnerId: s.target_owner_id };
+  }
+
+  async completeChunkedUpload(
+    appSlug: string,
+    ownerId: string,
+    uploadId: string,
+    actorId?: string,
+  ): Promise<FileRecord> {
     const res = await this.db.query<{
       id: string;
       path: string;
@@ -305,9 +350,11 @@ export class FileService {
       expected_version: string | null;
       device_id: string | null;
       status: string;
+      space_id: string | null;
+      target_owner_id: string | null;
     }>(
       `SELECT id, path, content_type, total_size::text, total_chunks, received_chunks,
-              expected_sha256, expected_version::text, device_id, status
+              expected_sha256, expected_version::text, device_id, status, space_id, target_owner_id
        FROM stockez_core.upload_sessions
        WHERE id = $1 AND app_slug = $2 AND owner_id = $3`,
       [uploadId, appSlug, ownerId],
@@ -315,6 +362,12 @@ export class FileService {
     const s = res.rows[0];
     if (!s || s.status !== 'open') {
       throw new FileServiceError(404, 'UPLOAD_NOT_FOUND', 'Session d’envoi introuvable ou déjà terminée');
+    }
+    // Session ouverte par un éditeur dans un espace partagé : le fichier appartient
+    // au propriétaire de l'espace, l'appelant n'est que l'auteur (updated_by).
+    if (s.space_id && s.target_owner_id) {
+      actorId = actorId ?? ownerId;
+      ownerId = s.target_owner_id;
     }
     if (s.received_chunks.length !== s.total_chunks) {
       throw new FileServiceError(400, 'INCOMPLETE_UPLOAD', 'Tous les morceaux n’ont pas été reçus', {
@@ -356,7 +409,7 @@ export class FileService {
         const up = await tx.query<FileRow>(
           `UPDATE stockez_core.files
            SET size_bytes = $2, sha256 = $3, content_type = $4, blob_key = $5,
-               version = $6, device_id = $7, updated_at = now()
+               version = $6, device_id = $7, updated_at = now(), updated_by = $8
            WHERE id = $1
            RETURNING *`,
           [
@@ -367,14 +420,15 @@ export class FileService {
             destKey,
             nextVersion,
             s.device_id,
+            actorId ?? ownerId,
           ],
         );
         row = up.rows[0];
       } else {
         const ins = await tx.query<FileRow>(
           `INSERT INTO stockez_core.files
-             (id, app_slug, owner_id, path, size_bytes, sha256, content_type, blob_key, version, device_id)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+             (id, app_slug, owner_id, path, size_bytes, sha256, content_type, blob_key, version, device_id, updated_by)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
            RETURNING *`,
           [
             fileId,
@@ -387,6 +441,7 @@ export class FileService {
             destKey,
             nextVersion,
             s.device_id,
+            actorId ?? ownerId,
           ],
         );
         row = ins.rows[0];
@@ -403,7 +458,12 @@ export class FileService {
         entityId: row.id,
         op: 'upsert',
         version: nextVersion,
-        payload: { sizeBytes: assembled.sizeBytes, sha256: assembled.sha256, path: s.path },
+        payload: {
+          sizeBytes: assembled.sizeBytes,
+          sha256: assembled.sha256,
+          path: s.path,
+          updatedBy: actorId ?? ownerId,
+        },
       });
       return row;
     });
@@ -476,6 +536,7 @@ export class FileService {
     fileId: string;
     newPath: string;
     expectedVersion?: number;
+    actorId?: string;
   }): Promise<FileRecord> {
     const newPath = normalizeFilePath(input.newPath);
     return this.db.transaction(async (tx) => {
@@ -502,10 +563,10 @@ export class FileService {
       const nextVersion = currentVersion + 1;
       const updated = await tx.query<FileRow>(
         `UPDATE stockez_core.files
-         SET path = $2, version = $3, updated_at = now()
+         SET path = $2, version = $3, updated_at = now(), updated_by = $4
          WHERE id = $1
          RETURNING *`,
-        [input.fileId, newPath, nextVersion],
+        [input.fileId, newPath, nextVersion, input.actorId ?? input.ownerId],
       );
       await this.hub.recordAndPublish(tx, {
         appSlug: input.appSlug,
@@ -515,13 +576,13 @@ export class FileService {
         entityId: input.fileId,
         op: 'move',
         version: nextVersion,
-        payload: { fromPath: current.path, toPath: newPath },
+        payload: { fromPath: current.path, toPath: newPath, updatedBy: input.actorId ?? input.ownerId },
       });
       return toRecord(updated.rows[0]);
     });
   }
 
-  async trash(appSlug: string, ownerId: string, fileId: string): Promise<FileRecord> {
+  async trash(appSlug: string, ownerId: string, fileId: string, actorId?: string): Promise<FileRecord> {
     return this.db.transaction(async (tx) => {
       const currentRes = await tx.query<FileRow>(
         'SELECT * FROM stockez_core.files WHERE id = $1 AND app_slug = $2 AND owner_id = $3 FOR UPDATE',
@@ -534,10 +595,10 @@ export class FileService {
       const nextVersion = Number(current.version) + 1;
       const updated = await tx.query<FileRow>(
         `UPDATE stockez_core.files
-         SET trashed_at = now(), version = $2, updated_at = now()
+         SET trashed_at = now(), version = $2, updated_at = now(), updated_by = $3
          WHERE id = $1
          RETURNING *`,
-        [fileId, nextVersion],
+        [fileId, nextVersion, actorId ?? ownerId],
       );
       await this.hub.recordAndPublish(tx, {
         appSlug,
@@ -547,13 +608,13 @@ export class FileService {
         entityId: fileId,
         op: 'trash',
         version: nextVersion,
-        payload: { path: current.path },
+        payload: { path: current.path, updatedBy: actorId ?? ownerId },
       });
       return toRecord(updated.rows[0]);
     });
   }
 
-  async restore(appSlug: string, ownerId: string, fileId: string): Promise<FileRecord> {
+  async restore(appSlug: string, ownerId: string, fileId: string, actorId?: string): Promise<FileRecord> {
     return this.db.transaction(async (tx) => {
       const currentRes = await tx.query<FileRow>(
         'SELECT * FROM stockez_core.files WHERE id = $1 AND app_slug = $2 AND owner_id = $3 FOR UPDATE',
@@ -574,10 +635,10 @@ export class FileService {
       const nextVersion = Number(current.version) + 1;
       const updated = await tx.query<FileRow>(
         `UPDATE stockez_core.files
-         SET trashed_at = NULL, version = $2, updated_at = now()
+         SET trashed_at = NULL, version = $2, updated_at = now(), updated_by = $3
          WHERE id = $1
          RETURNING *`,
-        [fileId, nextVersion],
+        [fileId, nextVersion, actorId ?? ownerId],
       );
       await this.hub.recordAndPublish(tx, {
         appSlug,
@@ -587,7 +648,7 @@ export class FileService {
         entityId: fileId,
         op: 'restore',
         version: nextVersion,
-        payload: { path: current.path },
+        payload: { path: current.path, updatedBy: actorId ?? ownerId },
       });
       return toRecord(updated.rows[0]);
     });

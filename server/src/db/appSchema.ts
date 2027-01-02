@@ -35,6 +35,11 @@ export async function provisionAppSchema(db: DbQueryExecutor, slug: string): Pro
       PRIMARY KEY (owner_id, collection, id)
     )
   `);
+  // Traçabilité de l'auteur de la dernière modification (espaces partagés).
+  await db.query(`
+    ALTER TABLE "${schema}".records
+      ADD COLUMN IF NOT EXISTS updated_by uuid REFERENCES stockez_core.users(id) ON DELETE SET NULL
+  `);
   await db.query(`
     CREATE INDEX IF NOT EXISTS "idx_${schema}_records_updated"
       ON "${schema}".records (owner_id, collection, updated_at DESC)
